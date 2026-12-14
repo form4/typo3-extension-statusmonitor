@@ -1,0 +1,142 @@
+stages:
+  - validate
+  - deploy
+
+# Pipeline für die Wartungs-Branches release-<major>_x (z. B. release-12_x).
+# Unterschied zu master: Der GitHub-Spiegel bekommt nur den Tag, der Branch
+# "main" auf GitHub bleibt auf dem neuesten Major-Release stehen.
+#
+# Zwei Auslöser:
+#   1. Tag-Push (z. B. 12.0.2): GitLab-Composer-Paket + Tag nach GitHub.
+#   2. Manuell (Build -> Pipelines -> Run pipeline) auf release-<major>_x mit
+#      der Variable MIRROR_TAG=<vorhandener Tag>: spiegelt nur diesen Tag nach
+#      GitHub, z. B. für Tags, deren eigene CI-Datei das noch nicht konnte.
+#      Der Branch muss geschützt sein, sonst fehlen die protected Variablen.
+#
+# Benötigte CI/CD-Variablen (wie auf master):
+#   GITHUB_REPO_SSH   z. B. git@github.com:ORG/REPO.git
+#   GITHUB_DEPLOY_KEY privater Deploy-Key mit Schreibrecht
+
+variables:
+  GIT_STRATEGY: fetch
+  GIT_DEPTH: "0"           # volle History für die Branch-Prüfung
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $MIRROR_TAG'
+    - when: never
+
+validate-release-tag:
+  stage: validate
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache git
+  script:
+    - |
+      set -eu
+
+      TAG="${CI_COMMIT_TAG:-$MIRROR_TAG}"
+      MAJOR="${TAG%%.*}"
+      RELEASE_BRANCH="release-${MAJOR}_x"
+
+      if [ -n "${CI_COMMIT_BRANCH:-}" ] && [ "$CI_COMMIT_BRANCH" != "$RELEASE_BRANCH" ]; then
+        echo "ERROR: Tag $TAG gehört zu $RELEASE_BRANCH, die Pipeline läuft aber auf $CI_COMMIT_BRANCH."
+        exit 1
+      fi
+
+      git fetch origin \
+        "+refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}" \
+        "+refs/tags/${TAG}:refs/tags/${TAG}"
+      TAG_SHA="$(git rev-parse "${TAG}^{commit}")"
+
+      echo "Prüfe: Tag $TAG ($TAG_SHA) muss auf $RELEASE_BRANCH liegen…"
+      if ! git merge-base --is-ancestor "$TAG_SHA" "origin/${RELEASE_BRANCH}"; then
+        echo "ERROR: Tag $TAG liegt nicht auf $RELEASE_BRANCH."
+        exit 1
+      fi
+
+      echo "Prüfe: Version in composer.json muss zum Tag passen…"
+      if ! git show "${TAG}:composer.json" | grep -q "\"version\": \"${TAG}\""; then
+        echo "ERROR: composer.json im Tag enthält nicht \"version\": \"${TAG}\" (Packagist würde den Tag überspringen)."
+        exit 1
+      fi
+
+      echo "OK: Tag $TAG liegt auf $RELEASE_BRANCH, Version passt."
+
+publish-composer-package:
+  stage: deploy
+  image: curlimages/curl:8.11.1
+  needs: ["validate-release-tag"]
+  rules:
+    - if: '$CI_COMMIT_TAG'
+  script:
+    - 'curl --fail --header "Job-Token: $CI_JOB_TOKEN" --data tag=$CI_COMMIT_TAG "${CI_API_V4_URL}/projects/$CI_PROJECT_ID/packages/composer"'
+  environment: production
+
+publish-to-github:
+  stage: deploy
+  image: alpine:3.20
+  needs: ["validate-release-tag"]
+  before_script:
+    - apk add --no-cache git openssh-client
+    - |
+      set -eu
+
+      if [ -z "${GITHUB_REPO_SSH:-}" ]; then
+        echo "ERROR: Variable GITHUB_REPO_SSH ist nicht gesetzt (Branch/Tag geschützt?)."
+        exit 1
+      fi
+      if [ -z "${GITHUB_DEPLOY_KEY:-}" ]; then
+        echo "ERROR: GITHUB_DEPLOY_KEY fehlt (Branch/Tag geschützt?)."
+        exit 1
+      fi
+
+      mkdir -p ~/.ssh
+      chmod 700 ~/.ssh
+      eval "$(ssh-agent -s)"
+
+      if [ -f "$GITHUB_DEPLOY_KEY" ]; then
+        install -m 600 "$GITHUB_DEPLOY_KEY" ~/.ssh/github_deploy_key
+      else
+        printf '%s' "$GITHUB_DEPLOY_KEY" | tr -d '\r' > ~/.ssh/github_deploy_key
+        chmod 600 ~/.ssh/github_deploy_key
+      fi
+      ssh-add ~/.ssh/github_deploy_key
+
+      ssh-keyscan -t rsa,ecdsa,ed25519 github.com >> ~/.ssh/known_hosts
+      chmod 644 ~/.ssh/known_hosts
+
+      cat > ~/.ssh/config <<'EOF'
+      Host github.com
+        IdentityFile ~/.ssh/github_deploy_key
+        IdentitiesOnly yes
+        StrictHostKeyChecking yes
+      EOF
+      chmod 600 ~/.ssh/config
+  script:
+    - |
+      set -eu
+
+      TAG="${CI_COMMIT_TAG:-$MIRROR_TAG}"
+      git fetch origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+
+      echo "Exportiere Snapshot des Tags $TAG…"
+      rm -rf /tmp/export
+      mkdir -p /tmp/export
+      git archive --format=tar "$TAG" | tar -x -C /tmp/export
+
+      cd /tmp/export
+      git init
+      git config user.name  "form4 GmbH"
+      git config user.email "typo3@form4.de"
+      git add -A
+      git commit -m "Release ${TAG}"
+      git tag "$TAG"
+
+      git remote add origin "$GITHUB_REPO_SSH"
+
+      # Nur den Tag pushen, ohne --force: ein bestehender Tag auf GitHub
+      # wird nie überschrieben, "main" bleibt unangetastet.
+      echo "Push nach GitHub: nur Tag $TAG"
+      git push origin "refs/tags/${TAG}"
